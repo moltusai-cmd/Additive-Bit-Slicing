@@ -1,0 +1,26 @@
+# Binaries and executables
+ninja_engine
+*.o
+*.a
+*.so
+*.nb
+*.gguf
+*.bin
+
+# Python environment and caches
+venv/
+__pycache__/
+*.pyc
+
+# Local weights and data
+models/
+*.pt
+qwen_hybrid_g8_blocks/
+
+# Archiving
+archive/
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
