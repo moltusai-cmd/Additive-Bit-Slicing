@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <omp.h>
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 void ninja_embedding_lookup(const NinjaModel* model, uint32_t token_id, float* out_hidden_state) {
     if (token_id >= model->vocab_size) return;
@@ -15,42 +17,49 @@ void ninja_embedding_lookup(const NinjaModel* model, uint32_t token_id, float* o
     }
 }
 
-static const int8_t BASE3_DECODE[27][3] = {
-    {-1,-1,-1}, {-1,-1, 0}, {-1,-1, 1}, {-1, 0,-1}, {-1, 0, 0}, {-1, 0, 1}, {-1, 1,-1}, {-1, 1, 0}, {-1, 1, 1},
-    { 0,-1,-1}, { 0,-1, 0}, { 0,-1, 1}, { 0, 0,-1}, { 0, 0, 0}, { 0, 0, 1}, { 0, 1,-1}, { 0, 1, 0}, { 0, 1, 1},
-    { 1,-1,-1}, { 1,-1, 0}, { 1,-1, 1}, { 1, 0,-1}, { 1, 0, 0}, { 1, 0, 1}, { 1, 1,-1}, { 1, 1, 0}, { 1, 1, 1}
-};
+void ninja_gemm_lut_avx2(int M, int K, const float* x, const NinjaLayer* layer, float* y_out) {
+    memset(y_out, 0, M * sizeof(float));
+    if (layer->num_slices == 0) return;
 
-void ninja_gemm_triple_avx2(int M, int K, const int8_t* x_quant, const NinjaLayer* layer, float* y_out, float scale_x) {
-    int g = layer->group_size;
-    int k_packed = (K + 2) / 3;
-    float inv_scale_x = 1.0f / (scale_x + 1e-8f);
+    int g_size = layer->group_size;
+    if (g_size == 0) g_size = 1;
 
-    #pragma omp parallel for schedule(static)
-    for (int i = 0; i < M; i++) {
-        double row_acc = 0.0;
-        for (int j = 0; j < K; j += g) {
-            float sum0 = 0, sum1 = 0, sum2 = 0;
-            for (int sub_j = 0; sub_j < g; sub_j++) {
-                int col = j + sub_j;
-                if (col >= K) break;
-                int byte_idx = col / 3;
-                int pos = col % 3;
-                uint8_t idx0 = layer->slices[0].packed_weights[i * k_packed + byte_idx];
-                uint8_t idx1 = layer->slices[1].packed_weights[i * k_packed + byte_idx];
-                uint8_t idx2 = layer->slices[2].packed_weights[i * k_packed + byte_idx];
-                sum0 += (float)x_quant[col] * BASE3_DECODE[idx0][pos];
-                sum1 += (float)x_quant[col] * BASE3_DECODE[idx1][pos];
-                sum2 += (float)x_quant[col] * BASE3_DECODE[idx2][pos];
+    for (uint32_t s = 0; s < layer->num_slices; s++) {
+        uint8_t* packed = layer->slices[s].packed_weights;
+        float16* scales = layer->slices[s].scales;
+        uint32_t k_padded = layer->slices[s].k_padded;
+        
+        // IMPORTANT: The number of groups per row is based on the actual K,
+        // which matches what the Python exporter produces.
+        uint32_t num_groups = layer->slices[s].scales_len / (2 * M); 
+
+        #pragma omp parallel for
+        for (int i = 0; i < M; i++) {
+            float sum = 0.0f;
+            const uint8_t* row_packed = packed + i * (k_padded / 3);
+            const float16* row_scales = scales + i * num_groups;
+
+            for (int j = 0; j < K; j += 3) {
+                int8_t idx = (int8_t)row_packed[j / 3];
+                int w0 = (idx / 9) - 1;
+                int w1 = (idx % 9) / 3 - 1;
+                int w2 = (idx % 3) - 1;
+                
+                float s0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(row_scales[j / g_size])));
+                float s1 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(row_scales[(j+1) / g_size])));
+                float s2 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(row_scales[(j+2) / g_size])));
+
+                sum += x[j] * (float)w0 * s0;
+                if (j + 1 < K) sum += x[j+1] * (float)w1 * s1;
+                if (j + 2 < K) sum += x[j+2] * (float)w2 * s2;
             }
-            int scale_idx = (i * (K / g)) + (j / g);
-            float sc0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(layer->slices[0].scales[scale_idx])));
-            float sc1 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(layer->slices[1].scales[scale_idx])));
-            float sc2 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(layer->slices[2].scales[scale_idx])));
-            row_acc += (double)(sum0 * sc0 + sum1 * sc1 + sum2 * sc2);
+            y_out[i] += sum;
         }
-        float row_final = (float)(row_acc * inv_scale_x);
-        if (layer->bias) row_final += _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(layer->bias[i])));
-        y_out[i] = row_final;
+    }
+
+    if (layer->bias) {
+        for (int i = 0; i < M; i++) {
+            y_out[i] += _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(layer->bias[i])));
+        }
     }
 }

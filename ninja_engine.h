@@ -18,9 +18,11 @@ typedef struct {
     uint32_t num_slices;
     uint32_t group_size;
     struct {
+        uint32_t M;
+        uint32_t k_padded;
         uint8_t* packed_weights;
-        float16* scales;
         uint32_t weights_len;
+        float16* scales;
         uint32_t scales_len;
     } slices[5];
     float16* bias;
@@ -72,7 +74,7 @@ typedef struct {
 NinjaModel* ninja_model_load(const char* filename);
 void ninja_model_free(NinjaModel* model);
 void ninja_embedding_lookup(const NinjaModel* model, uint32_t token_id, float* out_x);
-void ninja_gemm_triple_avx2(int M, int K, const int8_t* x, const NinjaLayer* layer, float* y_out, float scale_x);
+void ninja_gemm_lut_avx2(int M, int K, const float* x, const NinjaLayer* layer, float* y_out);
 void ninja_rmsnorm(float* x, float16* weight, int dim);
 void ninja_softmax(float* x, int n);
 
