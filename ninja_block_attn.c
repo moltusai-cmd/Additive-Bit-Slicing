@@ -10,17 +10,24 @@ static inline float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 static void apply_rope(float* vec, int num_heads, int head_dim, int rope_dim, int pos) {
     float theta_base = 10000000.0f; // Qwen 3.5 uses 10M
     int half_dim = rope_dim / 2;
+    
+    // Precompute cos/sin for this position (same for all heads)
+    float cos_vals[128]; // Max half_dim
+    float sin_vals[128];
+    for (int i = 0; i < half_dim; i++) {
+        float theta = powf(theta_base, -((float)(i * 2) / (float)rope_dim));
+        float m_theta = (float)pos * theta;
+        cos_vals[i] = cosf(m_theta);
+        sin_vals[i] = sinf(m_theta);
+    }
+
     for (int h = 0; h < num_heads; h++) {
         float* head_vec = vec + h * head_dim;
         for (int i = 0; i < half_dim; i++) {
-            float theta = powf(theta_base, -((float)(i * 2) / (float)rope_dim));
-            float m_theta = (float)pos * theta;
-            float cos_val = cosf(m_theta);
-            float sin_val = sinf(m_theta);
             float x0 = head_vec[i];
             float x1 = head_vec[i + half_dim];
-            head_vec[i]            = x0 * cos_val - x1 * sin_val;
-            head_vec[i + half_dim] = x0 * sin_val + x1 * cos_val;
+            head_vec[i]            = x0 * cos_vals[i] - x1 * sin_vals[i];
+            head_vec[i + half_dim] = x0 * sin_vals[i] + x1 * cos_vals[i];
         }
     }
 }
@@ -75,21 +82,41 @@ void ninja_block_attn(const NinjaModel* model, int layer_idx, float* x, float* k
         float scores[1024]; 
         float max_score = -1e10f;
         for (int t = 0; t <= pos; t++) {
-            float sum = 0;
             float* k_past = k_cache + t * 512 + kv_h * 256;
-            for (int d = 0; d < 256; d++) sum += q[h * 256 + d] * k_past[d];
+            float* q_head = q + h * 256;
+            
+            __m256 v_sum = _mm256_setzero_ps();
+            for (int d = 0; d < 256; d += 8) {
+                __m256 v_q = _mm256_loadu_ps(&q_head[d]);
+                __m256 v_k = _mm256_loadu_ps(&k_past[d]);
+                v_sum = _mm256_fmadd_ps(v_q, v_k, v_sum);
+            }
+            float buffer[8];
+            _mm256_storeu_ps(buffer, v_sum);
+            float sum = buffer[0] + buffer[1] + buffer[2] + buffer[3] + 
+                        buffer[4] + buffer[5] + buffer[6] + buffer[7];
+            
             scores[t] = sum * att_scale;
             if (scores[t] > max_score) max_score = scores[t];
         }
+        
         float sum_exp = 0;
         for (int t = 0; t <= pos; t++) {
             scores[t] = expf(scores[t] - max_score);
             sum_exp += scores[t];
         }
+        
+        float* out_h = attn_acc + h * 256;
         for (int t = 0; t <= pos; t++) {
             float s = scores[t] / sum_exp;
+            __m256 v_s = _mm256_set1_ps(s);
             float* v_past = v_cache + t * 512 + kv_h * 256;
-            for (int d = 0; d < 256; d++) attn_acc[h * 256 + d] += s * v_past[d];
+            
+            for (int d = 0; d < 256; d += 8) {
+                __m256 v_v = _mm256_loadu_ps(&v_past[d]);
+                __m256 v_out = _mm256_loadu_ps(&out_h[d]);
+                _mm256_storeu_ps(&out_h[d], _mm256_fmadd_ps(v_s, v_v, v_out));
+            }
         }
     }
 

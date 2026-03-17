@@ -71,6 +71,10 @@ typedef struct {
 } NinjaState;
 
 // Functions
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 NinjaModel* ninja_model_load(const char* filename);
 void ninja_model_free(NinjaModel* model);
 void ninja_embedding_lookup(const NinjaModel* model, uint32_t token_id, float* out_x);
@@ -85,5 +89,9 @@ void ninja_block_mlp(const NinjaModel* model, int layer_idx, float* x, float* ou
 
 // Main Forward
 uint32_t ninja_forward(const NinjaModel* model, NinjaState* state, uint32_t token_id);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
