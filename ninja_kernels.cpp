@@ -7,14 +7,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-// 2-bit Unpack Table: 1 byte (4 weights) -> 4 floats
 static float unpack_2bit[256][4];
 static int tbl_init = 0;
 
 extern "C" void init_unpack_table() {
     if (tbl_init) return;
     for (int i = 0; i < 256; i++) {
-        // [w3 w2 w1 w0] where each is 2 bits
         unpack_2bit[i][0] = (float)((i & 0x03) - 1);
         unpack_2bit[i][1] = (float)(((i >> 2) & 0x03) - 1);
         unpack_2bit[i][2] = (float)(((i >> 4) & 0x03) - 1);
@@ -33,6 +31,14 @@ void ninja_embedding_lookup(const NinjaModel* model, uint32_t token_id, float* o
     }
 }
 
+static inline float hsum_float_avx(__m256 x) {
+    __m128 res = _mm256_extractf128_ps(x, 1);
+    res = _mm_add_ps(res, _mm256_castps256_ps128(x));
+    res = _mm_add_ps(res, _mm_movehl_ps(res, res));
+    res = _mm_add_ss(res, _mm_movehdup_ps(res));
+    return _mm_cvtss_f32(res);
+}
+
 void ninja_gemm_lut_avx2(int M, int K, const float* x, const NinjaLayer* layer, float* y_out) {
     init_unpack_table();
     memset(y_out, 0, M * sizeof(float));
@@ -47,50 +53,47 @@ void ninja_gemm_lut_avx2(int M, int K, const float* x, const NinjaLayer* layer, 
         uint32_t k_padded = layer->slices[s].k_padded;
         uint32_t num_groups = layer->slices[s].scales_len / (2 * M); 
 
-        #pragma omp parallel
-        {
-            alignas(32) float w_buf[8192];
-            
-            #pragma omp for schedule(dynamic, 8)
-            for (int i = 0; i < M; i++) {
-                const uint8_t* row_packed = packed + i * (k_padded / 4);
-                const float16* row_scales_f16 = scales + i * num_groups;
-                
-                // 1. Unpack 4 weights per byte into L1 buffer (Very Fast)
-                for (uint32_t p = 0; p < k_padded / 4; p++) {
-                    uint8_t idx = row_packed[p];
-                    float* target = &w_buf[p * 4];
-                    float* source = unpack_2bit[idx];
-                    // Using SSE for 4-float copy
-                    _mm_storeu_ps(target, _mm_loadu_ps(source));
-                }
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int i = 0; i < M; i += 4) {
+            __m256 v_sum0 = _mm256_setzero_ps();
+            __m256 v_sum1 = _mm256_setzero_ps();
+            __m256 v_sum2 = _mm256_setzero_ps();
+            __m256 v_sum3 = _mm256_setzero_ps();
 
-                // 2. AVX2 Dot Product (FMA)
-                __m256 v_sum = _mm256_setzero_ps();
-                int j = 0;
-                for (; j <= K - 8; j += 8) {
-                    __m256 v_x = _mm256_loadu_ps(&x[j]);
-                    __m256 v_w = _mm256_load_ps(&w_buf[j]);
-                    
-                    // Fetch scale per group
-                    float s_val = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(row_scales_f16[j / g_size])));
-                    __m256 v_s = _mm256_set1_ps(s_val);
-                    
-                    v_sum = _mm256_fmadd_ps(v_x, _mm256_mul_ps(v_w, v_s), v_sum);
-                }
-                
-                float buffer[8];
-                _mm256_storeu_ps(buffer, v_sum);
-                float sum = buffer[0] + buffer[1] + buffer[2] + buffer[3] + 
-                            buffer[4] + buffer[5] + buffer[6] + buffer[7];
-                
-                // Remainder
-                for (; j < K; j++) {
-                    float s_val = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(row_scales_f16[j / g_size])));
-                    sum += x[j] * w_buf[j] * s_val;
-                }
-                y_out[i] += sum;
+            const uint8_t* p0 = packed + (i + 0) * (k_padded / 4);
+            const uint8_t* p1 = packed + (i + 1) * (k_padded / 4);
+            const uint8_t* p2 = packed + (i + 2) * (k_padded / 4);
+            const uint8_t* p3 = packed + (i + 3) * (k_padded / 4);
+
+            float s0[1024], s1[1024], s2[1024], s3[1024];
+            for(uint32_t g=0; g<num_groups; g++) {
+                s0[g] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(scales[(i+0)*num_groups + g])));
+                s1[g] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(scales[(i+1)*num_groups + g])));
+                s2[g] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(scales[(i+2)*num_groups + g])));
+                s3[g] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(scales[(i+3)*num_groups + g])));
             }
+
+            for (int j = 0; j < K; j += 8) {
+                __m256 v_x = _mm256_loadu_ps(&x[j]);
+                int gs = j / g_size;
+
+                __m256 v_w0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(unpack_2bit[p0[j/4]])), _mm_loadu_ps(unpack_2bit[p0[j/4+1]]), 1);
+                v_sum0 = _mm256_fmadd_ps(v_x, _mm256_mul_ps(v_w0, _mm256_set1_ps(s0[gs])), v_sum0);
+
+                __m256 v_w1 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(unpack_2bit[p1[j/4]])), _mm_loadu_ps(unpack_2bit[p1[j/4+1]]), 1);
+                v_sum1 = _mm256_fmadd_ps(v_x, _mm256_mul_ps(v_w1, _mm256_set1_ps(s1[gs])), v_sum1);
+
+                __m256 v_w2 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(unpack_2bit[p2[j/4]])), _mm_loadu_ps(unpack_2bit[p2[j/4+1]]), 1);
+                v_sum2 = _mm256_fmadd_ps(v_x, _mm256_mul_ps(v_w2, _mm256_set1_ps(s2[gs])), v_sum2);
+
+                __m256 v_w3 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(unpack_2bit[p3[j/4]])), _mm_loadu_ps(unpack_2bit[p3[j/4+1]]), 1);
+                v_sum3 = _mm256_fmadd_ps(v_x, _mm256_mul_ps(v_w3, _mm256_set1_ps(s3[gs])), v_sum3);
+            }
+
+            y_out[i+0] += hsum_float_avx(v_sum0);
+            y_out[i+1] += hsum_float_avx(v_sum1);
+            y_out[i+2] += hsum_float_avx(v_sum2);
+            y_out[i+3] += hsum_float_avx(v_sum3);
         }
     }
 
