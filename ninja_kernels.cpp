@@ -70,16 +70,20 @@ void ninja_gemm_lut_avx2(int M, int K, const float* x, const NinjaLayer* layer, 
                 int gs = j / g_size;
                 int j4 = j / 4;
 
-                #define DO_FMA_NOIF(p_ptr, v_sum, row_off) { \
+                // Software Prefetch Weights
+                _mm_prefetch((const char*)(p0 + j4 + 128), _MM_HINT_T0);
+                _mm_prefetch((const char*)(p4 + j4 + 128), _MM_HINT_T0);
+
+                #define DO_FMA_PREFETCH(p_ptr, v_sum, row_off) { \
                     __m256 v_w = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(unpack_2bit[p_ptr[j4]])), _mm_loadu_ps(unpack_2bit[p_ptr[j4+1]]), 1); \
                     float s_val = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(scales[(i+row_off)*num_groups + gs]))); \
                     v_sum = _mm256_fmadd_ps(v_x, _mm256_mul_ps(v_w, _mm256_set1_ps(s_val)), v_sum); \
                 }
 
-                DO_FMA_NOIF(p0, v_sum0, 0); DO_FMA_NOIF(p1, v_sum1, 1);
-                DO_FMA_NOIF(p2, v_sum2, 2); DO_FMA_NOIF(p3, v_sum3, 3);
-                DO_FMA_NOIF(p4, v_sum4, 4); DO_FMA_NOIF(p5, v_sum5, 5);
-                DO_FMA_NOIF(p6, v_sum6, 6); DO_FMA_NOIF(p7, v_sum7, 7);
+                DO_FMA_PREFETCH(p0, v_sum0, 0); DO_FMA_PREFETCH(p1, v_sum1, 1);
+                DO_FMA_PREFETCH(p2, v_sum2, 2); DO_FMA_PREFETCH(p3, v_sum3, 3);
+                DO_FMA_PREFETCH(p4, v_sum4, 4); DO_FMA_PREFETCH(p5, v_sum5, 5);
+                DO_FMA_PREFETCH(p6, v_sum6, 6); DO_FMA_PREFETCH(p7, v_sum7, 7);
             }
 
             y_out[i+0] += hsum_float_avx(v_sum0); y_out[i+1] += hsum_float_avx(v_sum1);
@@ -88,7 +92,6 @@ void ninja_gemm_lut_avx2(int M, int K, const float* x, const NinjaLayer* layer, 
             y_out[i+6] += hsum_float_avx(v_sum6); y_out[i+7] += hsum_float_avx(v_sum7);
         }
 
-        // Remainder loop
         for (int i = (M / 8) * 8; i < M; i++) {
             __m256 v_sum = _mm256_setzero_ps();
             const uint8_t* p = packed + i * (k_padded / 4);
