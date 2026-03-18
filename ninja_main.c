@@ -17,12 +17,21 @@ uint32_t ninja_sample_greedy(const NinjaModel* model, float* x) {
         
         #pragma omp for nowait
         for (uint32_t t = 0; t < model->vocab_size; t++) {
-            float logit = 0.0f;
             const float16* weight_row = &model->lm_head_weight[t * model->hidden_size];
-            for (int j = 0; j < (int)model->hidden_size; j++) {
-                float w = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(weight_row[j])));
-                logit += x[j] * w;
+            __m256 v_logit = _mm256_setzero_ps();
+            
+            // Vectorized dot product for LM Head
+            for (int j = 0; j < (int)model->hidden_size; j += 8) {
+                __m256 vx = _mm256_loadu_ps(&x[j]);
+                __m256 vw = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)&weight_row[j]));
+                v_logit = _mm256_fmadd_ps(vx, vw, v_logit);
             }
+            
+            // Horizontal sum
+            float res[8];
+            _mm256_storeu_ps(res, v_logit);
+            float logit = res[0]+res[1]+res[2]+res[3]+res[4]+res[5]+res[6]+res[7];
+
             if (logit > local_max) { local_max = logit; local_best = t; }
         }
         #pragma omp critical
