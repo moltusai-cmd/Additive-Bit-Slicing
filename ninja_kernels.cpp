@@ -45,47 +45,60 @@ void ninja_gemm_lut_avx2(int M, int K, const float* x, const NinjaLayer* layer, 
     if (layer->num_slices == 0) return;
 
     int g_size = layer->group_size;
-    if (g_size == 0) g_size = 1;
+    if (g_size == 0) g_size = 8;
 
     for (uint32_t s = 0; s < layer->num_slices; s++) {
         const uint8_t* packed = layer->slices[s].packed_weights;
         const float16* scales = layer->slices[s].scales;
         uint32_t k_padded = layer->slices[s].k_padded;
-        uint32_t num_groups = layer->slices[s].scales_len / (2 * M); 
+        uint32_t num_groups = layer->slices[s].scales_len / (2 * layer->slices[s].M); 
 
         #pragma omp parallel for schedule(dynamic, 1)
-        for (int i = 0; i < M; i += 8) {
-            __m256 v_sum[8];
-            for (int r = 0; r < 8; r++) v_sum[r] = _mm256_setzero_ps();
+        for (int i = 0; i < (M / 8) * 8; i += 8) {
+            __m256 v_sum0 = _mm256_setzero_ps(); __m256 v_sum1 = _mm256_setzero_ps();
+            __m256 v_sum2 = _mm256_setzero_ps(); __m256 v_sum3 = _mm256_setzero_ps();
+            __m256 v_sum4 = _mm256_setzero_ps(); __m256 v_sum5 = _mm256_setzero_ps();
+            __m256 v_sum6 = _mm256_setzero_ps(); __m256 v_sum7 = _mm256_setzero_ps();
 
-            const uint8_t* p[8];
-            float s_local[8][1024]; 
-
-            for (int r = 0; r < 8; r++) {
-                int row = (i + r < M) ? (i + r) : (M - 1);
-                p[r] = packed + row * (k_padded / 4);
-                for (uint32_t g = 0; g < num_groups; g++) {
-                    s_local[r][g] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(scales[row * num_groups + g])));
-                }
-            }
+            const uint8_t* p0 = packed + (i+0)*(k_padded/4); const uint8_t* p1 = packed + (i+1)*(k_padded/4);
+            const uint8_t* p2 = packed + (i+2)*(k_padded/4); const uint8_t* p3 = packed + (i+3)*(k_padded/4);
+            const uint8_t* p4 = packed + (i+4)*(k_padded/4); const uint8_t* p5 = packed + (i+5)*(k_padded/4);
+            const uint8_t* p6 = packed + (i+6)*(k_padded/4); const uint8_t* p7 = packed + (i+7)*(k_padded/4);
 
             for (int j = 0; j < K; j += 8) {
                 __m256 v_x = _mm256_loadu_ps(&x[j]);
                 int gs = j / g_size;
+                int j4 = j / 4;
 
-                for (int r = 0; r < 8; r++) {
-                    __m128 w_lo = _mm_loadu_ps(unpack_2bit[p[r][j/4]]);
-                    __m128 w_hi = _mm_loadu_ps(unpack_2bit[p[r][j/4+1]]);
-                    __m256 v_w = _mm256_insertf128_ps(_mm256_castps128_ps256(w_lo), w_hi, 1);
-                    v_sum[r] = _mm256_fmadd_ps(v_x, _mm256_mul_ps(v_w, _mm256_set1_ps(s_local[r][gs])), v_sum[r]);
+                #define DO_FMA_NOIF(p_ptr, v_sum, row_off) { \
+                    __m256 v_w = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(unpack_2bit[p_ptr[j4]])), _mm_loadu_ps(unpack_2bit[p_ptr[j4+1]]), 1); \
+                    float s_val = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(scales[(i+row_off)*num_groups + gs]))); \
+                    v_sum = _mm256_fmadd_ps(v_x, _mm256_mul_ps(v_w, _mm256_set1_ps(s_val)), v_sum); \
                 }
+
+                DO_FMA_NOIF(p0, v_sum0, 0); DO_FMA_NOIF(p1, v_sum1, 1);
+                DO_FMA_NOIF(p2, v_sum2, 2); DO_FMA_NOIF(p3, v_sum3, 3);
+                DO_FMA_NOIF(p4, v_sum4, 4); DO_FMA_NOIF(p5, v_sum5, 5);
+                DO_FMA_NOIF(p6, v_sum6, 6); DO_FMA_NOIF(p7, v_sum7, 7);
             }
 
-            for (int r = 0; r < 8; r++) {
-                if (i + r < M) {
-                    y_out[i + r] += hsum_float_avx(v_sum[r]);
-                }
+            y_out[i+0] += hsum_float_avx(v_sum0); y_out[i+1] += hsum_float_avx(v_sum1);
+            y_out[i+2] += hsum_float_avx(v_sum2); y_out[i+3] += hsum_float_avx(v_sum3);
+            y_out[i+4] += hsum_float_avx(v_sum4); y_out[i+5] += hsum_float_avx(v_sum5);
+            y_out[i+6] += hsum_float_avx(v_sum6); y_out[i+7] += hsum_float_avx(v_sum7);
+        }
+
+        // Remainder loop
+        for (int i = (M / 8) * 8; i < M; i++) {
+            __m256 v_sum = _mm256_setzero_ps();
+            const uint8_t* p = packed + i * (k_padded / 4);
+            for (int j = 0; j < K; j += 8) {
+                __m256 v_x = _mm256_loadu_ps(&x[j]);
+                __m256 v_w = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(unpack_2bit[p[j/4]])), _mm_loadu_ps(unpack_2bit[p[j/4+1]]), 1);
+                float s_val = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(scales[i * num_groups + j / g_size])));
+                v_sum = _mm256_fmadd_ps(v_x, _mm256_mul_ps(v_w, _mm256_set1_ps(s_val)), v_sum);
             }
+            y_out[i] += hsum_float_avx(v_sum);
         }
     }
 
