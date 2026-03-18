@@ -13,16 +13,26 @@ model_id = "models/qwen3.5-0.8b"
 NUM_LAYERS = 24
 HIDDEN_SIZE = 1024
 
-def pack_weights_tl2(ws):
+def pack_weights_2bit(ws):
+    # ws: (M, K)
     M, K = ws.shape
-    K_padded = ((K + 95) // 96) * 96
+    # Padding for 2-bit SIMD (multiple of 32 for AVX2)
+    K_padded = ((K + 31) // 32) * 32
     pad_size = K_padded - K
     if pad_size > 0:
         ws = torch.cat([ws, torch.zeros(M, pad_size, device=ws.device)], dim=1)
-    w_unsigned = (ws + 1).to(torch.int8) 
-    w_reshaped = w_unsigned.view(M, -1, 3) 
-    indices = w_reshaped[:, :, 0] * 9 + w_reshaped[:, :, 1] * 3 + w_reshaped[:, :, 2]
-    return indices.to(torch.uint8).numpy().tobytes(), K_padded
+    
+    # Ternary {-1, 0, 1} -> {0, 1, 2}
+    w_unsigned = (ws + 1).to(torch.uint8)
+    
+    # Pack 4 weights into 1 byte: [w3 w2 w1 w0]
+    w_reshaped = w_unsigned.view(M, -1, 4)
+    packed = (w_reshaped[:, :, 3] << 6) | \
+             (w_reshaped[:, :, 2] << 4) | \
+             (w_reshaped[:, :, 1] << 2) | \
+             (w_reshaped[:, :, 0])
+             
+    return packed.to(torch.uint8).numpy().tobytes(), K_padded
 
 def write_tensor(f, name, data_dict):
     ws_list = data_dict['ws']
@@ -33,7 +43,7 @@ def write_tensor(f, name, data_dict):
     f.write(struct.pack('I', g_size))        
     for i in range(len(ws_list)):
         M, K = ws_list[i].shape
-        packed_w, K_padded = pack_weights_tl2(ws_list[i])
+        packed_w, K_padded = pack_weights_2bit(ws_list[i])
         f.write(struct.pack('I', M))
         f.write(struct.pack('I', K_padded))
         f.write(struct.pack('I', len(packed_w)))
@@ -48,12 +58,12 @@ def write_tensor(f, name, data_dict):
     else: f.write(struct.pack('I', 0))
 
 def main():
-    print(f"🛠️ NINJA CONVERTER (V2.3 - REAL RNN ORDER) -> {OUTPUT_FILE} 🛠️")
+    print(f"🛠️ NINJA CONVERTER V4.0 (2-BIT PACKING) -> {OUTPUT_FILE} 🛠️")
     if not os.path.exists(SOURCE_DIR): return
     with open(OUTPUT_FILE, "wb") as f:
         header = bytearray(256)
         struct.pack_into('5s', header, 0, b"NINJA")
-        struct.pack_into('I', header, 8, 2)
+        struct.pack_into('I', header, 8, 4) # Version 4
         struct.pack_into('I', header, 12, HIDDEN_SIZE)
         struct.pack_into('I', header, 16, NUM_LAYERS)
         struct.pack_into('I', header, 20, 248320)
@@ -74,7 +84,6 @@ def main():
             f.write(struct.pack('I', len(ln2))); f.write(ln2)
 
             if not is_attn_layer:
-                # Real Order: qkv, z, b, a, out
                 sub_layers = ["attn_qkv", "attn_z", "attn_b", "attn_a", "attn_out_proj"]
                 prefix = f"model.layers.{n}.linear_attn.conv1d"
                 cw = sd.get(f"{prefix}.weight").to(torch.float16).numpy().tobytes()
@@ -85,11 +94,9 @@ def main():
                 dt_bias = sd.get(f"model.layers.{n}.linear_attn.dt_bias")
                 dtb = dt_bias.to(torch.float16).numpy().tobytes() if dt_bias is not None else b""
                 f.write(struct.pack('I', len(dtb))); f.write(dtb)
-                rnn_norm_w = sd.get(f"model.layers.{n}.linear_attn.norm.weight")
-                rnw = rnn_norm_w.to(torch.float16).numpy().tobytes() if rnn_norm_w is not None else b""
+                rnw = sd.get(f"model.layers.{n}.linear_attn.norm.weight").to(torch.float16).numpy().tobytes()
                 f.write(struct.pack('I', len(rnw))); f.write(rnw)
-                a_log = sd.get(f"model.layers.{n}.linear_attn.A_log")
-                alw = a_log.to(torch.float16).numpy().tobytes() if a_log is not None else b""
+                alw = sd.get(f"model.layers.{n}.linear_attn.A_log").to(torch.float16).numpy().tobytes()
                 f.write(struct.pack('I', len(alw))); f.write(alw)
                 f.write(struct.pack('I', 0)); f.write(struct.pack('I', 0))
             else:
@@ -121,7 +128,7 @@ def main():
         lm_head_weight = sd.get("lm_head.weight").to(torch.float16).numpy().tobytes()
         f.write(struct.pack('I', len(lm_head_weight))); f.write(lm_head_weight)
 
-    print(f"\n✅ SUCCESS : {OUTPUT_FILE} généré.")
+    print(f"\n✅ SUCCESS : {OUTPUT_FILE} (V4 2-Bit) généré.")
 
 if __name__ == "__main__":
     main()

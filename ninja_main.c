@@ -90,7 +90,8 @@ int main(int argc, char** argv) {
     printf("Once upon a time");
     fflush(stdout);
 
-    int gen_len = 50;
+    int gen_len = 100;
+
     double start_time = omp_get_wtime();
     for (int i = 0; i < gen_len; i++) { 
         current_token = ninja_forward(model, &state, current_token);
