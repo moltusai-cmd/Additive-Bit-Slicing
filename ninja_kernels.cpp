@@ -1,113 +1,104 @@
 #include "ninja_engine.h"
 #include <immintrin.h>
-#include <string.h>
-#include <stdint.h>
-#include <omp.h>
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
+#include <cmath>
+#include <algorithm>
 
-static float unpack_2bit[256][4];
-static int tbl_init = 0;
-
-extern "C" void init_unpack_table() {
-    if (tbl_init) return;
-    for (int i = 0; i < 256; i++) {
-        unpack_2bit[i][0] = (float)((i & 0x03) - 1);
-        unpack_2bit[i][1] = (float)(((i >> 2) & 0x03) - 1);
-        unpack_2bit[i][2] = (float)(((i >> 4) & 0x03) - 1);
-        unpack_2bit[i][3] = (float)(((i >> 6) & 0x03) - 1);
-    }
-    tbl_init = 1;
+static inline float fp16_to_fp32(float16 h) {
+    uint32_t h32 = h;
+    uint32_t sign = (h32 & 0x8000) << 16;
+    uint32_t exp  = (h32 & 0x7C00) >> 10;
+    uint32_t mant = (h32 & 0x03FF) << 13;
+    if (exp == 0x1F) exp = 0xFF;
+    else if (exp == 0) exp = 0;
+    else exp += 127 - 15;
+    uint32_t res = sign | (exp << 23) | mant;
+    union { uint32_t u; float f; } u;
+    u.u = res;
+    return u.f;
 }
 
-void ninja_embedding_lookup(const NinjaModel* model, uint32_t token_id, float* out_hidden_state) {
-    if (token_id >= model->vocab_size) return;
-    const float16* emb_ptr = &model->embedding_table[token_id * model->hidden_size];
-    for (uint32_t i = 0; i < model->hidden_size; i += 8) {
-        __m128i vh = _mm_loadu_si128((const __m128i*)&emb_ptr[i]);
-        __m256 vs = _mm256_cvtph_ps(vh);
-        _mm256_storeu_ps(&out_hidden_state[i], vs);
-    }
-}
+extern "C" {
 
-static inline float hsum_float_avx(__m256 x) {
-    __m128 res = _mm256_extractf128_ps(x, 1);
-    res = _mm_add_ps(res, _mm256_castps256_ps128(x));
-    res = _mm_add_ps(res, _mm_movehl_ps(res, res));
-    res = _mm_add_ss(res, _mm_movehdup_ps(res));
-    return _mm_cvtss_f32(res);
-}
+void ninja_gemm_w1a8_v17(const NinjaLayer* layer, const float* x, float* y_out) {
+    const int M = (int)layer->M;
+    const int K = (int)layer->K;
+    const uint8_t* __restrict__ data = layer->golden_blocks;
 
-void ninja_gemm_lut_avx2(int M, int K, const float* x, const NinjaLayer* layer, float* y_out) {
-    init_unpack_table();
-    memset(y_out, 0, M * sizeof(float));
-    if (layer->num_slices == 0) return;
+    #pragma omp parallel for
+    for (int i = 0; i < M; i++) {
+        const uint8_t* __restrict__ row_ptr = data + (i * (K / 16) * 32);
+        
+        __m256 row_sum_vec = _mm256_setzero_ps();
+        __m256i sign_bit = _mm256_set1_epi32(0x80000000);
 
-    int g_size = layer->group_size;
-    if (g_size == 0) g_size = 8;
+        for (int j = 0; j < K; j += 16) {
+            const uint8_t* __restrict__ block = row_ptr + (j / 16) * 32;
+            const uint8_t* __restrict__ weights = block;
+            const float16* __restrict__ scales = (const float16*)(block + 16);
+            
+            float sf[8];
+            for (int s = 0; s < 8; s++) sf[s] = fp16_to_fp32(scales[s]);
 
-    for (uint32_t s = 0; s < layer->num_slices; s++) {
-        const uint8_t* packed = layer->slices[s].packed_weights;
-        const float16* scales = layer->slices[s].scales;
-        uint32_t k_padded = layer->slices[s].k_padded;
-        uint32_t num_groups = layer->slices[s].scales_len / (2 * layer->slices[s].M); 
+            __m256 x1 = _mm256_loadu_ps(&x[j]);
+            __m256 x2 = _mm256_loadu_ps(&x[j+8]);
 
-        #pragma omp parallel for schedule(dynamic, 1)
-        for (int i = 0; i < (M / 8) * 8; i += 8) {
-            __m256 v_sum0 = _mm256_setzero_ps(); __m256 v_sum1 = _mm256_setzero_ps();
-            __m256 v_sum2 = _mm256_setzero_ps(); __m256 v_sum3 = _mm256_setzero_ps();
-            __m256 v_sum4 = _mm256_setzero_ps(); __m256 v_sum5 = _mm256_setzero_ps();
-            __m256 v_sum6 = _mm256_setzero_ps(); __m256 v_sum7 = _mm256_setzero_ps();
+            __m256i w32_1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)&weights[0]));
+            __m256i w32_2 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)&weights[8]));
 
-            const uint8_t* p0 = packed + (i+0)*(k_padded/4); const uint8_t* p1 = packed + (i+1)*(k_padded/4);
-            const uint8_t* p2 = packed + (i+2)*(k_padded/4); const uint8_t* p3 = packed + (i+3)*(k_padded/4);
-            const uint8_t* p4 = packed + (i+4)*(k_padded/4); const uint8_t* p5 = packed + (i+5)*(k_padded/4);
-            const uint8_t* p6 = packed + (i+6)*(k_padded/4); const uint8_t* p7 = packed + (i+7)*(k_padded/4);
+            for (int s = 0; s < 8; s++) {
+                __m256 scale = _mm256_set1_ps(sf[s]);
 
-            for (int j = 0; j < K; j += 8) {
-                __m256 v_x = _mm256_loadu_ps(&x[j]);
-                int gs = j / g_size;
-                int j4 = j / 4;
+                __m256i shift = _mm256_set1_epi32(31 - s);
+                __m256i bit_msb_1 = _mm256_sllv_epi32(w32_1, shift);
+                __m256i bit_msb_2 = _mm256_sllv_epi32(w32_2, shift);
 
-                // Software Prefetch Weights
-                _mm_prefetch((const char*)(p0 + j4 + 128), _MM_HINT_T0);
-                _mm_prefetch((const char*)(p4 + j4 + 128), _MM_HINT_T0);
+                // Flip sign bit of X if weight bit is 0 (branchless logic)
+                __m256i flip_mask_1 = _mm256_andnot_si256(bit_msb_1, sign_bit);
+                __m256i flip_mask_2 = _mm256_andnot_si256(bit_msb_2, sign_bit);
 
-                #define DO_FMA_PREFETCH(p_ptr, v_sum, row_off) { \
-                    __m256 v_w = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(unpack_2bit[p_ptr[j4]])), _mm_loadu_ps(unpack_2bit[p_ptr[j4+1]]), 1); \
-                    float s_val = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(scales[(i+row_off)*num_groups + gs]))); \
-                    v_sum = _mm256_fmadd_ps(v_x, _mm256_mul_ps(v_w, _mm256_set1_ps(s_val)), v_sum); \
-                }
+                __m256 x1_signed = _mm256_xor_ps(x1, _mm256_castsi256_ps(flip_mask_1));
+                __m256 x2_signed = _mm256_xor_ps(x2, _mm256_castsi256_ps(flip_mask_2));
 
-                DO_FMA_PREFETCH(p0, v_sum0, 0); DO_FMA_PREFETCH(p1, v_sum1, 1);
-                DO_FMA_PREFETCH(p2, v_sum2, 2); DO_FMA_PREFETCH(p3, v_sum3, 3);
-                DO_FMA_PREFETCH(p4, v_sum4, 4); DO_FMA_PREFETCH(p5, v_sum5, 5);
-                DO_FMA_PREFETCH(p6, v_sum6, 6); DO_FMA_PREFETCH(p7, v_sum7, 7);
+                __m256 combined = _mm256_add_ps(x1_signed, x2_signed);
+                row_sum_vec = _mm256_fmadd_ps(combined, scale, row_sum_vec);
             }
-
-            y_out[i+0] += hsum_float_avx(v_sum0); y_out[i+1] += hsum_float_avx(v_sum1);
-            y_out[i+2] += hsum_float_avx(v_sum2); y_out[i+3] += hsum_float_avx(v_sum3);
-            y_out[i+4] += hsum_float_avx(v_sum4); y_out[i+5] += hsum_float_avx(v_sum5);
-            y_out[i+6] += hsum_float_avx(v_sum6); y_out[i+7] += hsum_float_avx(v_sum7);
         }
-
-        for (int i = (M / 8) * 8; i < M; i++) {
-            __m256 v_sum = _mm256_setzero_ps();
-            const uint8_t* p = packed + i * (k_padded / 4);
-            for (int j = 0; j < K; j += 8) {
-                __m256 v_x = _mm256_loadu_ps(&x[j]);
-                __m256 v_w = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(unpack_2bit[p[j/4]])), _mm_loadu_ps(unpack_2bit[p[j/4+1]]), 1);
-                float s_val = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(scales[i * num_groups + j / g_size])));
-                v_sum = _mm256_fmadd_ps(v_x, _mm256_mul_ps(v_w, _mm256_set1_ps(s_val)), v_sum);
-            }
-            y_out[i] += hsum_float_avx(v_sum);
-        }
+        
+        float fs[8];
+        _mm256_storeu_ps(fs, row_sum_vec);
+        y_out[i] = fs[0] + fs[1] + fs[2] + fs[3] + fs[4] + fs[5] + fs[6] + fs[7];
     }
+}
 
-    if (layer->bias) {
-        for (int i = 0; i < M; i++) {
-            y_out[i] += _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(layer->bias[i])));
-        }
+void ninja_rmsnorm(float* x, float16* weight, int dim) {
+    float ss = 0.0f;
+    for (int i = 0; i < dim; i++) ss += x[i] * x[i];
+    ss = 1.0f / sqrtf(ss / dim + 1e-6f);
+    for (int i = 0; i < dim; i++) x[i] = x[i] * ss * (1.0f + fp16_to_fp32(weight[i]));
+}
+
+void ninja_rmsnorm_multi(float* x, float16* weight, int dim) {
+    float ss = 0.0f;
+    for (int i = 0; i < dim; i++) ss += x[i] * x[i];
+    ss = 1.0f / sqrtf(ss / dim + 1e-6f);
+    for (int i = 0; i < dim; i++) x[i] = x[i] * ss * fp16_to_fp32(weight[i]);
+}
+
+void ninja_softmax(float* x, int n) {
+    float max_val = x[0];
+    for (int i = 1; i < n; i++) if (x[i] > max_val) max_val = x[i];
+    float sum = 0.0f;
+    for (int i = 0; i < n; i++) {
+        x[i] = expf(x[i] - max_val);
+        sum += x[i];
     }
+    for (int i = 0; i < n; i++) x[i] /= sum;
+}
+
+void ninja_embedding_lookup(const NinjaModel* model, uint32_t token_id, float* out_x) {
+    if (token_id >= model->vocab_size) token_id = 0;
+    float16* emb = model->embedding_table + (token_id * model->hidden_size);
+    for (int i = 0; i < (int)model->hidden_size; i++) out_x[i] = fp16_to_fp32(emb[i]);
+}
+
 }

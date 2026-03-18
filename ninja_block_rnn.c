@@ -1,184 +1,154 @@
 #include "ninja_engine.h"
-#include <immintrin.h>
-#include <math.h>
-#include <string.h>
 #include <stdlib.h>
-#include <stdio.h>
+#include <string.h>
+#include <math.h>
 
-static inline float silu(float x) { return x / (1.0f + expf(-x)); }
-static inline float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
-static inline float softplus(float x) { if (x > 20.0f) return x; return logf(1.0f + expf(x)); }
-
-static void l2norm_sum(float* x, int dim) {
-    float ss = 0.0f;
-    __m256 v_sum = _mm256_setzero_ps();
-    for (int i = 0; i < dim; i += 8) {
-        __m256 v_x = _mm256_loadu_ps(&x[i]);
-        v_sum = _mm256_fmadd_ps(v_x, v_x, v_sum);
-    }
-    float buffer[8];
-    _mm256_storeu_ps(buffer, v_sum);
-    for (int i = 0; i < 8; i++) ss += buffer[i];
-    
-    float inv_std = 1.0f / sqrtf(ss + 1e-6f);
-    __m256 v_inv = _mm256_set1_ps(inv_std);
-    for (int i = 0; i < dim; i += 8) {
-        __m256 v_x = _mm256_loadu_ps(&x[i]);
-        _mm256_storeu_ps(&x[i], _mm256_mul_ps(v_x, v_inv));
-    }
+static inline float softplus(float x) {
+    if (x > 20.0f) return x;
+    if (x < -20.0f) return 0.0f;
+    return logf(1.0f + expf(x));
 }
 
-void ninja_block_rnn(const NinjaModel* model, int layer_idx, float* x, float* h_states_flat, float* conv_states, float* out) {
-    int d_model = 1024;
-    int n_heads = 16;
-    int d_head = 128;
-    
+static inline float silu(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+static inline float sigmoid(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+static inline float fp16_to_fp32_local(float16 h) {
+    uint32_t h32 = h;
+    uint32_t sign = (h32 & 0x8000) << 16;
+    uint32_t exp  = (h32 & 0x7C00) >> 10;
+    uint32_t mant = (h32 & 0x03FF) << 13;
+    if (exp == 0x1F) exp = 0xFF; else if (exp == 0) exp = 0; else exp += 127 - 15;
+    uint32_t res = sign | (exp << 23) | mant;
+    union { uint32_t u; float f; } u; u.u = res; return u.f;
+}
+
+static void l2norm(float* vec, int dim) {
+    float sum = 0.0f;
+    for (int i = 0; i < dim; i++) sum += vec[i] * vec[i];
+    float inv_norm = 1.0f / sqrtf(sum + 1e-6f);
+    for (int i = 0; i < dim; i++) vec[i] *= inv_norm;
+}
+
+void ninja_block_rnn(const NinjaModel* model, int layer_idx, float* x, NinjaState* state, float* out) {
     NinjaBlock* b = &model->blocks[layer_idx];
+    int d_model = (int)model->hidden_size;
+    int d_rnn = 2048;
+    
+    // 2. Causal Conv1d (before Projections!)
+    float* qkv = (float*)malloc(b->rnn_attn[0]->M * sizeof(float)); // 6144
+    float* gate_z = (float*)malloc(b->rnn_attn[1]->M * sizeof(float));
+    float* proj_a = (float*)malloc(b->rnn_attn[2]->M * sizeof(float));
+    float* proj_b = (float*)malloc(b->rnn_attn[3]->M * sizeof(float));
 
-    // 1. Projections
-    float qkv[6144], z[2048], gate_b[16], gate_a[16];
-    ninja_gemm_lut_avx2(6144, d_model, x, b->rnn_attn[0], qkv);
-    ninja_gemm_lut_avx2(2048, d_model, x, b->rnn_attn[1], z);
-    ninja_gemm_lut_avx2(16,   d_model, x, b->rnn_attn[2], gate_b);
-    ninja_gemm_lut_avx2(16,   d_model, x, b->rnn_attn[3], gate_a);
-
-    // 2. Causal Conv1d
-    float qkv_conv[6144];
+    // First projection to get raw QKV
+    ninja_gemm_w1a8_v17(b->rnn_attn[0], x, qkv);
+    
+    // Apply Conv1D on QKV
+    float* qkv_conv = (float*)malloc(6144 * sizeof(float));
+    float* conv_hist = state->conv_states[layer_idx]; // History of 6144 * 3
+    
     for (int i = 0; i < 6144; i++) {
-        float* hist = conv_states + i * 3;
-        float cw0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(b->conv1d_w[i*4 + 0])));
-        float cw1 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(b->conv1d_w[i*4 + 1])));
-        float cw2 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(b->conv1d_w[i*4 + 2])));
-        float cw3 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(b->conv1d_w[i*4 + 3])));
+        float* hist = conv_hist + i * 3;
+        float cw0 = fp16_to_fp32_local(b->conv1d_w[i*4 + 0]);
+        float cw1 = fp16_to_fp32_local(b->conv1d_w[i*4 + 1]);
+        float cw2 = fp16_to_fp32_local(b->conv1d_w[i*4 + 2]);
+        float cw3 = fp16_to_fp32_local(b->conv1d_w[i*4 + 3]);
         
         float conv_out = hist[0]*cw0 + hist[1]*cw1 + hist[2]*cw2 + qkv[i]*cw3;
-        if (b->conv1d_b) conv_out += _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(b->conv1d_b[i])));
+        if (b->conv1d_b) conv_out += fp16_to_fp32_local(b->conv1d_b[i]);
         
         qkv_conv[i] = silu(conv_out);
         hist[0] = hist[1]; hist[1] = hist[2]; hist[2] = qkv[i];
     }
+    
+    // Use the convoluted output for the rest
+    float* q = qkv_conv;
+    float* k = qkv_conv + d_rnn;
+    float* v = qkv_conv + 2 * d_rnn;
 
-    // 3. RNN Gated Delta Scan (AVX2 Optimized)
-    float* q_p = qkv_conv; float* k_p = qkv_conv + 2048; float* v_p = qkv_conv + 4096;
-    float out_recurrent[2048];
+    // The other projections (Z, A, B) take the convoluted x as input ?
+    // WAIT: in Qwen 3.5, the linear_attn structure usually applies conv1d to the output of in_proj_qkv!
+    // The other projections take the original x.
+    ninja_gemm_w1a8_v17(b->rnn_attn[1], x, gate_z);
+    ninja_gemm_w1a8_v17(b->rnn_attn[2], x, proj_a);
+    ninja_gemm_w1a8_v17(b->rnn_attn[3], x, proj_b);
+    float* h = state->h_states[layer_idx];
+
+    // L2 Norm applied per head for Q and K
     float q_scale = 1.0f / sqrtf(128.0f);
+    for (int h_idx = 0; h_idx < 16; h_idx++) {
+        l2norm(q + h_idx * 128, 128);
+        for(int i=0; i<128; i++) q[h_idx * 128 + i] *= q_scale;
+        l2norm(k + h_idx * 128, 128);
+    }
 
-    for (int h = 0; h < n_heads; h++) {
-        float head_q[128], head_k[128], head_v[128];
-        memcpy(head_q, q_p + h * d_head, 128 * sizeof(float));
-        memcpy(head_k, k_p + h * d_head, 128 * sizeof(float));
-        memcpy(head_v, v_p + h * d_head, 128 * sizeof(float));
+    for (int h_idx = 0; h_idx < 16; h_idx++) {
+        float* q_h = q + (h_idx * 128);
+        float* k_h = k + (h_idx * 128);
+        float* v_h = v + (h_idx * 128);
+        float* h_h = h + (h_idx * 128 * 128);
+
+        float proj_a_val = proj_a[h_idx];
+        float proj_b_val = proj_b[h_idx];
+        float dt_bias_val = fp16_to_fp32_local(b->dt_bias[h_idx]);
+        float a_log_val = fp16_to_fp32_local(b->a_log[h_idx]);
         
-        l2norm_sum(head_q, 128);
-        l2norm_sum(head_k, 128);
+        float dt = dt_bias_val + proj_a_val;
+        float decay = expf(-softplus(dt) * expf(a_log_val));
+        float update = sigmoid(proj_b_val);
         
-        __m256 v_qscale = _mm256_set1_ps(q_scale);
-        for(int i=0; i<128; i+=8) {
-            _mm256_storeu_ps(&head_q[i], _mm256_mul_ps(_mm256_loadu_ps(&head_q[i]), v_qscale));
+        // 0. Apply decay to H FIRST! (Crucial for Delta Rule)
+        for (int i = 0; i < 16384; i++) {
+            h_h[i] *= decay;
         }
 
-        float* head_h = h_states_flat + h * d_head * d_head;
-        float a_l = b->a_log ? _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(b->a_log[h]))) : 0.0f;
-        float dt_b = b->dt_bias ? _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(b->dt_bias[h]))) : 0.0f;
-        
-        float g_decay = expf(-expf(a_l) * softplus(gate_a[h] + dt_b));
-        float beta = sigmoid(gate_b[h]);
-
-        // 3.1 Decay State (AVX2)
-        __m256 v_decay = _mm256_set1_ps(g_decay);
-        for (int i = 0; i < 16384; i += 8) {
-            _mm256_storeu_ps(&head_h[i], _mm256_mul_ps(_mm256_loadu_ps(&head_h[i]), v_decay));
-        }
-
-        // 3.2 Delta Rule Update
-        // kv_mem = h^T * k (AVX2)
-        float kv_mem[128] = {0};
-        for (int r = 0; r < 128; r++) {
-            __m256 v_kr = _mm256_set1_ps(head_k[r]);
-            for (int c = 0; c < 128; c += 8) {
-                __m256 v_h = _mm256_loadu_ps(&head_h[r * 128 + c]);
-                __m256 v_m = _mm256_loadu_ps(&kv_mem[c]);
-                _mm256_storeu_ps(&kv_mem[c], _mm256_fmadd_ps(v_kr, v_h, v_m));
+        // 1. Calculate v_diff = V - (H * K)
+        float v_diff[128];
+        for (int c = 0; c < 128; c++) {
+            float sum = 0.0f;
+            for (int r = 0; r < 128; r++) {
+                sum += h_h[r * 128 + c] * k_h[r];
             }
+            v_diff[c] = v_h[c] - sum;
         }
 
-        // delta = (v - kv_mem) * beta
-        __m256 v_beta = _mm256_set1_ps(beta);
-        float delta[128];
-        for (int i = 0; i < 128; i += 8) {
-            __m256 v_v = _mm256_loadu_ps(&head_v[i]);
-            __m256 v_m = _mm256_loadu_ps(&kv_mem[i]);
-            _mm256_storeu_ps(&delta[i], _mm256_mul_ps(_mm256_sub_ps(v_v, v_m), v_beta));
-        }
-
-        // h = h + k * delta^T (AVX2)
+        // 2. State Update: H = H + update * (K outer v_diff)
         for (int r = 0; r < 128; r++) {
-            __m256 v_kr = _mm256_set1_ps(head_k[r]);
-            for (int c = 0; c < 128; c += 8) {
-                __m256 v_h = _mm256_loadu_ps(&head_h[r * 128 + c]);
-                __m256 v_d = _mm256_loadu_ps(&delta[c]);
-                _mm256_storeu_ps(&head_h[r * 128 + c], _mm256_fmadd_ps(v_kr, v_d, v_h));
-            }
-        }
-
-        // 3.3 Recurrent Output = h^T * q (AVX2)
-        float* h_out = out_recurrent + h * d_head;
-        memset(h_out, 0, 128 * sizeof(float));
-        for (int r = 0; r < 128; r++) {
-            __m256 v_qr = _mm256_set1_ps(head_q[r]);
-            for (int c = 0; c < 128; c += 8) {
-                __m256 v_h = _mm256_loadu_ps(&head_h[r * 128 + c]);
-                __m256 v_o = _mm256_loadu_ps(&h_out[c]);
-                _mm256_storeu_ps(&h_out[c], _mm256_fmadd_ps(v_qr, v_h, v_o));
+            float k_val = k_h[r] * update;
+            for (int c = 0; c < 128; c++) {
+                h_h[r * 128 + c] += k_val * v_diff[c];
             }
         }
     }
 
-    // 4. Gated Output Norm (AVX2)
-    float out_gated[2048];
-    for (int h = 0; h < n_heads; h++){
-        float* head_in = out_recurrent + h * d_head;
-        float* head_out = out_gated + h * d_head;
-        float* head_z = z + h * d_head;
+    float* rnn_y = (float*)calloc(d_rnn, sizeof(float));
+    for (int h_idx = 0; h_idx < 16; h_idx++) {
+        float* q_h = q + (h_idx * 128);
+        float* h_h = h + (h_idx * 128 * 128);
+        float* y_h = rnn_y + (h_idx * 128);
         
-        float ss = 0.0f;
-        __m256 v_ss = _mm256_setzero_ps();
-        for(int i=0; i<128; i+=8) {
-            __m256 v_in = _mm256_loadu_ps(&head_in[i]);
-            v_ss = _mm256_fmadd_ps(v_in, v_in, v_ss);
-        }
-        float b_ss[8]; _mm256_storeu_ps(b_ss, v_ss);
-        for(int i=0; i<8; i++) ss += b_ss[i];
-        
-        float inv_std = 1.0f / sqrtf(ss / 128.0f + 1e-6f);
-        __m256 v_inv = _mm256_set1_ps(inv_std);
-        __m256 v_one = _mm256_set1_ps(1.0f);
-
-        for(int i=0; i<128; i+=8){
-            __m256 v_w = _mm256_set_ps(
-                _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(b->rnn_norm_w[i+7]))),
-                _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(b->rnn_norm_w[i+6]))),
-                _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(b->rnn_norm_w[i+5]))),
-                _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(b->rnn_norm_w[i+4]))),
-                _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(b->rnn_norm_w[i+3]))),
-                _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(b->rnn_norm_w[i+2]))),
-                _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(b->rnn_norm_w[i+1]))),
-                _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(b->rnn_norm_w[i+0])))
-            );
-            __m256 v_in = _mm256_loadu_ps(&head_in[i]);
-            __m256 v_zi = _mm256_loadu_ps(&head_z[i]);
-            
-            // Standard SILU: x / (1 + exp(-x))
-            // We'll keep it scalar for now inside the SIMD loop for simplicity or use a simple approx if needed.
-            float b_z[8]; _mm256_storeu_ps(b_z, v_zi);
-            float b_silu[8]; for(int k=0; k<8; k++) b_silu[k] = silu(b_z[k]);
-            __m256 v_silu = _mm256_loadu_ps(b_silu);
-
-            __m256 v_res = _mm256_mul_ps(_mm256_mul_ps(v_in, v_inv), _mm256_add_ps(v_one, v_w));
-            _mm256_storeu_ps(&head_out[i], _mm256_mul_ps(v_res, v_silu));
+        // y = q * h
+        for (int c = 0; c < 128; c++) {
+            float sum = 0.0f;
+            for (int r = 0; r < 128; r++) sum += q_h[r] * h_h[r * 128 + c];
+            y_h[c] = sum;
         }
     }
+    
+    // Normalisation finale du RNN par tête
+    for (int h_idx = 0; h_idx < 16; h_idx++) {
+        ninja_rmsnorm_multi(rnn_y + h_idx * 128, b->rnn_norm_w, 128);
+    }
 
-    // 5. Output Projection
-    ninja_gemm_lut_avx2(1024, 2048, out_gated, b->rnn_attn[4], out);
+    // Gating with z AFTER norm
+    for (int i = 0; i < d_rnn; i++) rnn_y[i] = rnn_y[i] * silu(gate_z[i]);
+
+    ninja_gemm_w1a8_v17(b->rnn_attn[4], rnn_y, out);
+
+    free(qkv); free(qkv_conv); free(gate_z); free(proj_a); free(proj_b); free(rnn_y);
 }
