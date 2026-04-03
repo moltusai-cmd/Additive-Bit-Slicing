@@ -1,26 +1,47 @@
-# Binaries and executables
-ninja_engine
-*.o
-*.a
-*.so
-*.nb
-*.gguf
-*.bin
-
-# Python environment and caches
-venv/
-__pycache__/
-*.pyc
-
-# Local weights and data
-models/
-*.pt
-qwen_hybrid_g8_blocks/
-
-# Archiving
-archive/
-
-# IDE and OS files
+# --- OS & IDE ---
+.DS_Store
 .vscode/
 .idea/
-.DS_Store
+*.swp
+*.swo
+
+# --- Python & Venv ---
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+.env
+.ruff_cache/
+.pytest_cache/
+
+# --- C++ & Compilation ---
+*.o
+*.obj
+*.so
+*.a
+ninja_engine/ninja_engine
+ninja_engine/ninja_engine.bin
+ninja_engine/ninja_utils.o
+# (Ajoute ici les noms de tes autres binaires si nécessaire)
+
+# --- Modèles et Poids (LOURDS) ---
+models/
+qwen_hybrid_g8_blocks/
+archive/
+nb_models/
+parity_dumps/
+*.safetensors
+*.gguf
+*.pt
+*.bin
+
+# --- Données de Calibration ---
+calibration_data.pt
+test_tokens
+
+# --- Exceptions ---
+# Si tu veux garder certains petits fichiers de config ou scripts spécifiques 
+# malgré les règles ci-dessus, décommente les lignes suivantes :
+# !models/config.json
+# !qwen_hybrid_g8_blocks/metadata.json

@@ -1,4 +1,0 @@
-Call 0, Layer 3, Pos 0, Raw scores: -0.313 (max=-0.313)
-Call 0, Layer 3, Pos 0, Softmax: 1.000 (sum_exp=1.000)
-Call 6, Layer 3, Pos 1, Raw scores: 3.417 3.076 (max=3.417)
-Call 6, Layer 3, Pos 1, Softmax: 0.584 0.416 (sum_exp=1.711)
